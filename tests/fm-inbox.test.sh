@@ -72,6 +72,53 @@ list_out=$(run_inbox "$home" list) || fail "list should succeed"
 assert_contains "$list_out" "hello from the terminal" "list should show the body"
 pass "plain note, list, and wake stay on the historical human path"
 
+# A PATH-resolved script may belong to another clone than the caller's root.
+home=$(make_home path-routing)
+caller_root="$home/caller"
+stale_root="$home/stale"
+secondmate="$home/secondmate"
+mkdir -p "$caller_root/state" "$caller_root/data" "$caller_root/config" \
+  "$stale_root/state" "$stale_root/data" "$stale_root/config" \
+  "$secondmate/state" "$secondmate/data" "$secondmate/config"
+cp -R "$ROOT/bin" "$caller_root/bin"
+cp -R "$ROOT/bin" "$stale_root/bin"
+
+caller_note=$( (cd "$caller_root" && env -u FM_HOME -u FM_STATE_OVERRIDE \
+  -u FM_DATA_OVERRIDE -u FM_CONFIG_OVERRIDE PATH="$stale_root/bin:$PATH" \
+  fm-inbox.sh note --json "route from caller root") ) \
+  || fail "PATH-resolved note from a Firstmate root should succeed"
+caller_id=$(printf '%s' "$caller_note" | json_get id)
+assert_equals "$caller_root/state/inbox/$caller_id.note" \
+  "$(printf '%s' "$caller_note" | json_get path)" \
+  "implicit home follows the caller's Firstmate root"
+assert_equals "1" "$(count_notes "$caller_root")" \
+  "PATH-resolved note is saved in the caller root"
+assert_equals "0" "$(count_notes "$stale_root")" \
+  "PATH-resolved note does not leak into the script's stale clone"
+
+secondmate_note=$( (cd "$caller_root" && env -u FM_STATE_OVERRIDE \
+  -u FM_DATA_OVERRIDE -u FM_CONFIG_OVERRIDE FM_HOME="$secondmate" \
+  PATH="$stale_root/bin:$PATH" fm-inbox.sh note --json "explicit secondmate home") ) \
+  || fail "explicit secondmate home should remain usable"
+secondmate_id=$(printf '%s' "$secondmate_note" | json_get id)
+assert_equals "$secondmate/state/inbox/$secondmate_id.note" \
+  "$(printf '%s' "$secondmate_note" | json_get path)" \
+  "explicit FM_HOME remains authoritative over the caller root"
+assert_equals "1" "$(count_notes "$secondmate")" \
+  "explicit secondmate note is saved in its isolated home"
+
+unrelated="$home/unrelated"
+mkdir -p "$unrelated"
+fallback_note=$( (cd "$unrelated" && env -u FM_HOME -u FM_STATE_OVERRIDE \
+  -u FM_DATA_OVERRIDE -u FM_CONFIG_OVERRIDE PATH="$stale_root/bin:$PATH" \
+  fm-inbox.sh note --json "script root fallback") ) \
+  || fail "PATH-resolved note outside a Firstmate root should keep the script-root fallback"
+fallback_id=$(printf '%s' "$fallback_note" | json_get id)
+assert_equals "$stale_root/state/inbox/$fallback_id.note" \
+  "$(printf '%s' "$fallback_note" | json_get path)" \
+  "unrelated working directory keeps the script-root fallback"
+pass "PATH-resolved notes follow the caller root while explicit secondmate routing and script-root fallback stay intact"
+
 # A saved note whose wake fails still exits 1 for callers that omit the new flags.
 isolated="$TMP_ROOT/isolated"
 mkdir -p "$isolated/bin"

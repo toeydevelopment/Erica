@@ -119,7 +119,14 @@ export PATH
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="$(cd "$SELF_DIR/.." && pwd)"
-FM_HOME="${FM_HOME:-$FM_ROOT}"
+# A PATH lookup can select code from another clone than the caller's Firstmate root.
+CALLER_ROOT=$(pwd -P)
+if [ -f "$CALLER_ROOT/bin/fm-inbox.sh" ] && [ -f "$CALLER_ROOT/bin/fm-wake-lib.sh" ]; then
+  DEFAULT_HOME=$CALLER_ROOT
+else
+  DEFAULT_HOME=$FM_ROOT
+fi
+FM_HOME="${FM_HOME:-$DEFAULT_HOME}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 INBOX="$STATE/inbox"
