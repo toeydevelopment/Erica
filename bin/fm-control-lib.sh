@@ -498,8 +498,8 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
 #
 # Both control-plane callers share this one implementation so the proof cannot
 # drift into two answers for the same endpoint.
-fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta] [mode]
-  local backend=${1-} target=${2-} meta=${3-} mode=${4-}
+fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta]
+  local backend=${1-} target=${2-} meta=${3-}
   fm_backend_source "$backend" \
     || { printf 'unproven\tbackend %s could not be loaded to prove anything about that endpoint' "'$backend'"; return 0; }
   case "$backend" in
@@ -507,27 +507,15 @@ fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta] [mode]
       printf 'unproven\ttmux absence cannot be proven from a task record: the record does not carry the endpoint'"'"'s socket identity, and a server-wide window inventory only describes the tmux server this process addresses, so a window absent from it may still be alive on another'
       ;;
     herdr)
-      if [ "$mode" = backend-change ]; then
-        # Moving off Herdr will not adopt any surviving pane, so a positively
-        # stopped session server proves no agent is running without starting
-        # Herdr back up.
-        case "$(fm_backend_herdr_endpoint_absence_recheck "$target" no-start)" in
-          dead) printf 'dead\t' ;;
-          alive) printf 'alive\t' ;;
-          missing) printf 'gone\t' ;;
-          *) printf 'unproven\tthe recorded herdr session'"'"'s server state could not be read, or its pane could not be classified' ;;
-        esac
-      else
-        # Start the RECORDED session's server (only the server - nothing is
-        # created) and re-read the recorded pane. A pane that comes back with the
-        # server was never destroyed.
-        case "$(fm_backend_herdr_endpoint_absence_recheck "$target")" in
-          dead) printf 'dead\t' ;;
-          alive) printf 'alive\t' ;;
-          missing) printf 'gone\t' ;;
-          *) printf 'unproven\tthe recorded herdr session'"'"'s server could not be started, or its pane could not be classified once it was running' ;;
-        esac
-      fi
+      # Start the RECORDED session's server (only the server - nothing is
+      # created) and re-read the recorded pane. A pane that comes back with the
+      # server was never destroyed.
+      case "$(fm_backend_herdr_endpoint_absence_recheck "$target")" in
+        dead) printf 'dead\t' ;;
+        alive) printf 'alive\t' ;;
+        missing) printf 'gone\t' ;;
+        *) printf 'unproven\tthe recorded herdr session'"'"'s server could not be started, or its pane could not be classified once it was running' ;;
+      esac
       ;;
     rex)
       case "$(fm_backend_rex_endpoint_absence_recheck "$target" "$(fm_meta_get "$meta" rex_server)")" in

@@ -2555,57 +2555,6 @@ fm_backend_herdr_server_running_state() {  # <session>
   ' 2>/dev/null || printf 'unknown'
 }
 
-# fm_backend_herdr_server_lifecycle_state: classify the named session's server
-# state without starting it, as running|stopped|retired|replacing|unknown, from
-# one `status --json` read plus the session-directory ownership markers
-# (docs/herdr-backend.md "Externally managed servers"):
-#   running   - `.server.running == true` and no replacement marker is present
-#   replacing - `firstmate-server-replacing` is present in the socket's session
-#               directory (mid-restart or live-handoff; never treat as stopped)
-#   retired   - `.server.running == false`, no replacement marker is present,
-#               and `firstmate-server-owner` is present in the socket's session
-#               directory (an external owner stopped the server and Firstmate
-#               may not start it)
-#   stopped   - `.server.running == false`, not replacing, and no owner marker
-#   unknown   - jq unavailable, status call failed, or `.server.running` is
-#               neither boolean true nor boolean false
-fm_backend_herdr_server_lifecycle_state() {  # <session>
-  local session=$1 status parsed running socket dir
-  command -v jq >/dev/null 2>&1 || { printf 'unknown'; return 0; }
-  status=$(fm_backend_herdr_cli "$session" status --json 2>/dev/null) || {
-    printf 'unknown'
-    return 0
-  }
-  parsed=$(printf '%s' "$status" | jq -r '
-    [
-      (if .server.running == true then "running"
-       elif .server.running == false then "stopped"
-       else "unknown" end),
-      (if (.server.socket | type) == "string" then .server.socket else "" end)
-    ] | @tsv
-  ' 2>/dev/null) || { printf 'unknown'; return 0; }
-  running=${parsed%%$'\t'*}
-  socket=${parsed#*$'\t'}
-  [ "$socket" != "$parsed" ] || socket=
-  case "$socket" in
-    /*|[A-Za-z]:[\\/]*)
-      dir=$(dirname "$socket")
-      if [ -e "$dir/$FM_BACKEND_HERDR_SERVER_REPLACING_MARKER" ]; then
-        printf 'replacing'
-        return 0
-      fi
-      if [ "$running" = stopped ] && [ -e "$dir/$FM_BACKEND_HERDR_SERVER_OWNER_MARKER" ]; then
-        printf 'retired'
-        return 0
-      fi
-      ;;
-  esac
-  case "$running" in
-    running|stopped) printf '%s' "$running" ;;
-    *) printf 'unknown' ;;
-  esac
-}
-
 # fm_backend_herdr_agent_state: recovery-grade state for the same session-start
 # sweep as the tmux classifier. It reuses the husk classifier rather than
 # creating a second Herdr state machine: a structurally gone pane is `missing`,
@@ -2661,23 +2610,9 @@ fm_backend_herdr_agent_state() {  # <target>
 # pane classifies `dead` (adoptable), a genuinely destroyed pane still reads
 # `missing`, a returning agent reads `alive`, and a server that will not start
 # is `unreadable` - unreachable, which refuses, rather than absence.
-#
-# When the optional second argument is `no-start` (used when relaunch moves a
-# task off Herdr onto another backend), a positively stopped server is NOT
-# started back up: no agent can be running in a stopped server and the caller
-# will not adopt any surviving Herdr pane, so `stopped` and `retired` classify
-# `missing` directly, `running` re-reads the pane, and `replacing` or `unknown`
-# stays `unreadable`.
-fm_backend_herdr_endpoint_absence_recheck() {  # <target> [no-start]
-  local target=$1 mode=${2:-}
+fm_backend_herdr_endpoint_absence_recheck() {  # <target>
+  local target=$1
   fm_backend_herdr_parse_target "$target" || { printf 'unreadable'; return 0; }
-  if [ "$mode" = no-start ]; then
-    case "$(fm_backend_herdr_server_lifecycle_state "$FM_BACKEND_HERDR_SESSION")" in
-      stopped|retired) printf 'missing'; return 0 ;;
-      running) fm_backend_herdr_agent_state "$target"; return 0 ;;
-      *) printf 'unreadable'; return 0 ;;
-    esac
-  fi
   fm_backend_herdr_server_ensure "$FM_BACKEND_HERDR_SESSION" >/dev/null 2>&1 \
     || { printf 'unreadable'; return 0; }
   fm_backend_herdr_agent_state "$target"
@@ -3887,22 +3822,14 @@ fm_backend_herdr_kill() {  # <target>
 # the exact recorded pane's structured presence
 # (fm_backend_herdr_pane_presence_state), read-only, so a refused, skipped,
 # or failed close never erases a live task's endpoint identity.
-# A structured pane_not_found proves the endpoint gone. When pane presence is
-# unknown because the session's server is retired (firstmate-server-owner is
-# present, firstmate-server-replacing is absent, and status reports
-# running=false), the shared lifecycle proof also proves the endpoint gone
-# without starting Herdr. Present presence, an unowned stopped server, a
-# replacement in progress, other unknown reads, and missing or malformed target
-# identity all refuse.
+# Only a structured pane_not_found proves the endpoint gone; present and
+# unknown presence refuse after every close path, and a missing or malformed
+# target identity is ambiguity that also refuses, never proof of a gone pane.
 fm_backend_herdr_endpoint_confirmed_gone() {  # <target>
   local presence
   fm_backend_herdr_parse_target "$1" || return 1
   presence=$(fm_backend_herdr_pane_presence_state "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")
-  if [ "$presence" = dead ]; then
-    return 0
-  fi
-  [ "$presence" = unknown ] \
-    && [ "$(fm_backend_herdr_server_lifecycle_state "$FM_BACKEND_HERDR_SESSION")" = retired ]
+  [ "$presence" = dead ]
 }
 
 # fm_backend_herdr_classify_agent_status: map a raw `agent get` agent_status

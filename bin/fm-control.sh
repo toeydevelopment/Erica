@@ -6,7 +6,6 @@
 #        fm-control.sh <task-id> exit
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>] [--account <entry>]
-#                                         [--backend <name>]
 #                                         (--note <text> | --note-file <path>)
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
@@ -74,16 +73,6 @@
 #              answer. Reclaim is HERDR- and REX-ONLY for the reason `exit` gives above:
 #              a tmux `missing` cannot be proven absent from a task record, so
 #              it refuses.
-#              An explicit --backend <name> moves a ship or scout task from its
-#              recorded backend to another relaunch-capable backend in the SAME
-#              recorded worktree, branch, and task identity. When the backend
-#              changes, the old endpoint must still be proven agent-free or
-#              proven gone (a positively stopped Herdr server counts as gone
-#              without starting Herdr back up), one fresh endpoint is created on
-#              the new backend, and the republished record replaces the old
-#              backend's fields with the new backend's fields. Moving a
-#              secondmate's backend stays owned by bin/fm-spawn.sh --secondmate.
-#              Without --backend, behavior stays unchanged.
 #              An explicit `default` model or effort clears that
 #              axis for the replacement. With no explicit axis, a secondmate
 #              re-resolves its durable config/secondmate-harness pin (harness
@@ -281,12 +270,10 @@ NEW_HARNESS=
 NEW_MODEL=
 NEW_EFFORT=
 NEW_ACCOUNT=
-NEW_BACKEND=
 HARNESS_SET=0
 MODEL_SET=0
 EFFORT_SET=0
 ACCOUNT_SET=0
-BACKEND_SET=0
 NOTE=
 NOTE_SET=0
 control_want_value=
@@ -300,7 +287,6 @@ for control_arg in "$@"; do
       model) NEW_MODEL=$control_arg; MODEL_SET=1 ;;
       effort) NEW_EFFORT=$control_arg; EFFORT_SET=1 ;;
       account) NEW_ACCOUNT=$control_arg; ACCOUNT_SET=1 ;;
-      backend) NEW_BACKEND=$control_arg; BACKEND_SET=1 ;;
       note) NOTE=$control_arg; NOTE_SET=1 ;;
       note_file)
         [ -f "$control_arg" ] || die "--note-file '$control_arg' is not a readable file"
@@ -320,8 +306,6 @@ for control_arg in "$@"; do
     --effort=*) NEW_EFFORT=${control_arg#--effort=}; EFFORT_SET=1 ;;
     --account) control_want_value=account ;;
     --account=*) NEW_ACCOUNT=${control_arg#--account=}; ACCOUNT_SET=1 ;;
-    --backend) control_want_value=backend ;;
-    --backend=*) NEW_BACKEND=${control_arg#--backend=}; BACKEND_SET=1 ;;
     --note) control_want_value=note ;;
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
     --note-file) control_want_value=note_file ;;
@@ -339,11 +323,10 @@ if [ -n "$control_want_value" ]; then
 fi
 
 if [ "$VERB" != relaunch ]; then
-  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$ACCOUNT_SET" = 0 ] && [ "$BACKEND_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
-    || die "--harness, --model, --effort, --account, --backend, and --note apply to 'relaunch' only"
+  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$ACCOUNT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
+    || die "--harness, --model, --effort, --account, and --note apply to 'relaunch' only"
 fi
 [ "$ACCOUNT_SET" = 0 ] || [ -n "$NEW_ACCOUNT" ] || die "--account requires a non-empty value"
-[ "$BACKEND_SET" = 0 ] || [ -n "$NEW_BACKEND" ] || die "--backend requires a non-empty value"
 [ "$HARNESS_SET" = 0 ] || [ -n "$NEW_HARNESS" ] || die "--harness requires a non-empty value"
 [ "$MODEL_SET" = 0 ] || [ -n "$NEW_MODEL" ] || die "--model requires a non-empty value"
 [ "$EFFORT_SET" = 0 ] || [ -n "$NEW_EFFORT" ] || die "--effort requires a non-empty value"
@@ -733,8 +716,7 @@ retire_busy_incarnation() {
 
 # do_exit: stop the running agent, preserving endpoint and worktree. Prints
 # `already-stopped`, `endpoint-gone`, or `stopped`.
-do_exit() {  # [absence-mode]
-  local absence_mode=${1:-}
+do_exit() {
   local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog
   require_state_verified_backend exit
   fm_control_backend_exit_supported "$BACKEND" \
@@ -753,7 +735,7 @@ do_exit() {  # [absence-mode]
       # "destroyed" with "unreachable from this seat". Route it through the
       # control plane's one absence proof - the same one the relaunch gate uses
       # - and report what that proof actually established, never more.
-      absence=$(fm_control_endpoint_absence_verdict "$BACKEND" "$T" "$META" "$absence_mode")
+      absence=$(fm_control_endpoint_absence_verdict "$BACKEND" "$T" "$META")
       case "${absence%%$'\t'*}" in
         gone)
           # Proven gone, so the agent that lived in it went with it: exit's
@@ -898,9 +880,6 @@ RELAUNCH_TX=
 RELAUNCH_BRIEF=
 PRIOR_HARNESS=$HARNESS
 PRIOR_RECORDED_HARNESS=$RECORDED_HARNESS
-PRIOR_BACKEND=$BACKEND
-TARGET_BACKEND=$BACKEND
-BACKEND_CHANGED=0
 CONFIG_HARNESS=
 CONFIG_MODEL=
 CONFIG_EFFORT=
@@ -920,10 +899,6 @@ journal_write() {  # <phase> [extra-line]...
     echo "phase=$phase"
     echo "ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "backend=$BACKEND"
-    if [ "$BACKEND_CHANGED" = 1 ]; then
-      echo "from_backend=$PRIOR_BACKEND"
-      echo "to_backend=$TARGET_BACKEND"
-    fi
     echo "endpoint=$T"
     echo "worktree=$WT"
     echo "kind=$KIND"
@@ -1092,7 +1067,7 @@ resolve_relaunch_profile() {
     "$SCRIPT_DIR/fm-harness.sh" validate-native-effort "$TARGET_HARNESS" "$TARGET_MODEL" "$TARGET_EFFORT" || return 1
   fi
   if [ "$TARGET_HARNESS" = hermes ]; then
-    [ "$TARGET_BACKEND" = tmux ] || die 'Hermes is verified on tmux only; refusing before the current worker stops'
+    [ "$BACKEND" = tmux ] || die 'Hermes is verified on tmux only; refusing before the current worker stops'
     [ "$TARGET_MODEL" = default ] || die 'Hermes models are profile-owned; relaunch requires the default model axis'
     # shellcheck source=bin/fm-hermes-lib.sh
     . "$SCRIPT_DIR/fm-hermes-lib.sh"
@@ -1250,26 +1225,9 @@ do_relaunch() {
   local exit_result state note_line
   local -a spawn_args
 
-  PRIOR_BACKEND=$BACKEND
-  TARGET_BACKEND=$BACKEND
-  BACKEND_CHANGED=0
-  if [ "$BACKEND_SET" = 1 ]; then
-    TARGET_BACKEND=$NEW_BACKEND
-    [ "$TARGET_BACKEND" = "$PRIOR_BACKEND" ] || BACKEND_CHANGED=1
-  fi
-
   require_state_verified_backend relaunch
   fm_control_backend_relaunch_supported "$BACKEND" \
     || die "task $ID runs on the $BACKEND backend, where a thread keeps its conversation and a new turn or provider change continues the same agent, so no fresh replacement can be launched into its endpoint; 'interrupt' ends its turn, and a fresh task needs a teardown and a new dispatch"
-  if [ "$BACKEND_CHANGED" = 1 ]; then
-    fm_backend_validate_spawn "$TARGET_BACKEND" || exit 1
-    fm_control_backend_state_verified "$TARGET_BACKEND" \
-      || die "target backend '$TARGET_BACKEND' has no recovery-grade agent-state classifier, so 'relaunch' cannot verify the replacement agent; refusing"
-    fm_control_backend_relaunch_supported "$TARGET_BACKEND" \
-      || die "target backend '$TARGET_BACKEND' cannot host a replacement agent for relaunch; refusing"
-    [ "$KIND" != secondmate ] \
-      || die "moving secondmate $ID to backend '$TARGET_BACKEND' is owned by the secondmate respawn path, not by relaunch (update config/backend and run bin/fm-spawn.sh $ID --secondmate)"
-  fi
   resolve_relaunch_profile
 
   case "$KIND" in
@@ -1304,11 +1262,7 @@ do_relaunch() {
   journal_write noted "${CHECKPOINT_LINES[@]}" "$note_line"
 
   journal_write stopping "${CHECKPOINT_LINES[@]}" "$note_line"
-  if [ "$BACKEND_CHANGED" = 1 ]; then
-    exit_result=$(do_exit backend-change)
-  else
-    exit_result=$(do_exit)
-  fi
+  exit_result=$(do_exit)
   journal_write exited "${CHECKPOINT_LINES[@]}" "$note_line" "exit_result=$exit_result"
 
   # The launch owner (fm-spawn --relaunch) clears the previous incarnation's
@@ -1319,26 +1273,22 @@ do_relaunch() {
   [ "$TARGET_MODEL" = default ] || spawn_args+=(--model "$TARGET_MODEL")
   [ "$TARGET_EFFORT" = default ] || spawn_args+=(--effort "$TARGET_EFFORT")
   [ -z "$TARGET_ACCOUNT" ] || spawn_args+=(--account "$TARGET_ACCOUNT")
-  [ "$BACKEND_SET" = 0 ] || spawn_args+=(--backend "$TARGET_BACKEND")
   if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
-    # $BACKEND and $T were resolved from the record before the launch. When the
-    # recorded endpoint was gone or --backend moved the task, the launch owner
-    # created a fresh endpoint and republished the record pointing at it, so
-    # every postcondition below must be read from the backend and endpoint the
-    # task now HAS, not the ones it had. Re-resolving through the same shared
-    # validation is what makes that safe: a record that no longer passes it
-    # refuses here rather than leaving this transaction polling an address
-    # nothing owns.
+    # $T was resolved from the record before the launch. When the recorded
+    # endpoint was gone, the launch owner created a fresh one and republished
+    # the record pointing at it, so every postcondition below must be read from
+    # the endpoint the task now HAS, not the one it had. Re-resolving through
+    # the same shared validation is what makes that safe: a record that no
+    # longer passes it refuses here rather than leaving this transaction
+    # polling an address nothing owns.
     # stdout is dropped (it is only the resolved target), but the refusal on
     # stderr names the exact row that failed - and in this one branch the record
     # was just rewritten by the launch owner, so that row is the whole
     # diagnostic. Let it through rather than dying with nothing to act on.
     if fm_backend_validate_task_endpoint "$META" "$ID" >/dev/null \
-       && [ -n "$FM_BACKEND_VALIDATED_TARGET" ] \
-       && [ "$FM_BACKEND_VALIDATED_BACKEND" = "$TARGET_BACKEND" ]; then
-      BACKEND=$FM_BACKEND_VALIDATED_BACKEND
+       && [ -n "$FM_BACKEND_VALIDATED_TARGET" ]; then
       T=$FM_BACKEND_VALIDATED_TARGET
     else
       die "the replacement agent for $ID was launched, but task $ID's republished record no longer passes endpoint validation (the refusal above names the row), so this transaction cannot say which endpoint to confirm it on; reconcile $META before any further control action"

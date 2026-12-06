@@ -70,48 +70,37 @@
 #   first in the private launch-brief overlay, including the exact task-owned
 #   steering inbox. This never rewrites a project's instruction files or a
 #   secondmate's charter.
-#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>] [--backend <name>]
+#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--account <entry>]
 #   --relaunch launches a replacement agent for an EXISTING task into that
 #   task's own recorded worktree, reusing its recorded endpoint when that
-#   endpoint still exists and the backend does not change, instead of creating
-#   either from scratch. It is the launch half of the control plane
-#   (bin/fm-control.sh relaunch), which owns the checkpoint, the progress note,
-#   stopping the previous agent, and the transaction; call fm-control rather
-#   than this flag directly unless you are deliberately re-launching an
-#   already-stopped task. Every task identity axis - kind, project or home,
-#   worktree, branch - comes from the task's validated state/<id>.meta, so
-#   --scout, --secondmate, a project positional, and batch pairs are all
-#   refused alongside it; harness, model, effort, a declared Claude or Codex
-#   account, and an explicit --backend <name> may change. Without --backend,
-#   the task stays on its recorded backend and behavior is unchanged. With
-#   --backend naming a different relaunch-capable backend (for a ship or scout;
-#   secondmate backend changes stay owned by --secondmate), the old endpoint
-#   must still be proven agent-free or proven gone (a positively stopped Herdr
-#   server counts as gone without starting Herdr back up), one fresh endpoint
-#   is created on the new backend in the same recorded worktree, and the
-#   republished record replaces the old backend's fields with the new
-#   backend's fields. It refuses unless the recorded endpoint is positively
-#   agent-free on a backend with both a recovery-grade agent-state classifier
-#   and replacement-agent support (tmux, herdr, or rex), and clears the
-#   previous harness's per-task wiring before arming the new incarnation. T3
-#   Code has the classifier but refuses relaunch because a thread keeps its
-#   conversation across turns and provider changes. Two verdicts are
-#   agent-free: a `dead` endpoint is ADOPTED as-is on the same backend (or
-#   rebound onto the new backend on a backend change), while an endpoint PROVEN
-#   gone is RE-CREATED in the recorded worktree and the republished record
-#   rebinds the task to it. That proof is its own step, because a backend's
-#   `missing` also covers an endpoint that is merely unreachable from here -
-#   and it is only available on HERDR and REX. On a same-backend Herdr reclaim,
-#   Herdr starts the recorded session's server and must still read the recorded
-#   pane as gone; on a backend change off Herdr, a positively stopped Herdr
-#   server proves absence without starting Herdr back up. A tmux `missing`
-#   always refuses: a task record carries no socket identity for its endpoint,
-#   so no read here can tell a destroyed window from one on a tmux server this
-#   process cannot address. An endpoint that turns out to have survived refuses
-#   too. The worktree is reused untouched either way; a rebind is a recovery,
-#   never a teardown. Only a crewmate or scout rebinds: a secondmate whose
-#   endpoint is gone is respawned by its own owner (`--secondmate`, driven by
-#   the session-start liveness sweep).
+#   endpoint still exists, instead of creating either from scratch. It is
+#   the launch half of the control plane (bin/fm-control.sh relaunch), which
+#   owns the checkpoint, the progress note, stopping the previous agent, and the
+#   transaction; call fm-control rather than this flag directly unless you are
+#   deliberately re-launching an already-stopped task. Every identity axis -
+#   backend, kind, project or home, worktree, endpoint - comes from the task's
+#   validated state/<id>.meta, so --backend, --scout, --secondmate, a project
+#   positional, and batch pairs are all refused alongside it; only harness,
+#   model, effort, and a declared Claude or Codex account may change, which
+#   is what makes a harness switch one ordinary relaunch. It refuses unless the
+#   recorded endpoint is positively agent-free on a backend with both a
+#   recovery-grade agent-state classifier and replacement-agent support
+#   (tmux or herdr), and clears the previous harness's per-task wiring
+#   before arming the new incarnation. T3 Code has the classifier but refuses
+#   relaunch because a thread keeps its conversation across turns and provider
+#   changes. Two verdicts are agent-free: a `dead`
+#   endpoint is ADOPTED as-is, while an endpoint PROVEN gone is RE-CREATED in the recorded
+#   worktree and the republished record rebinds the task to it. That proof is
+#   its own step, because a backend's `missing` also covers an endpoint that is
+#   merely unreachable from here - and it is only available on HERDR, which must
+#   still read the recorded pane as gone once that session's server is running
+#   again. A tmux `missing` always refuses: a task record carries no socket
+#   identity for its endpoint, so no read here can tell a destroyed window from
+#   one on a tmux server this process cannot address. An endpoint that turns out
+#   to have survived refuses too. The worktree is reused untouched either way; a
+#   rebind is a recovery, never a teardown. Only a crewmate or scout rebinds: a
+#   secondmate whose endpoint is gone is respawned by its own owner
+#   (`--secondmate`, driven by the session-start liveness sweep).
 #   Every fresh ship/scout launch and replacement explicitly enters the recorded
 #   worktree immediately before trust setup and brief delivery, and a pre-launch
 #   cwd check refuses any endpoint that still reports another copy; a Herdr shell
@@ -1289,12 +1278,15 @@ case "$EFFORT" in
   ;;
 esac
 
-# --relaunch reuses an existing task's worktree, project, and kind (and its
-# recorded backend/endpoint unless --backend explicitly moves it), so every
-# identity axis this block resolves for a fresh spawn instead comes from that
+# --relaunch reuses an existing task's endpoint, worktree, project, and kind,
+# so every axis this block resolves for a fresh spawn instead comes from that
 # task's own durable record below. Contradicting it on the command line is a
 # refusal rather than a silently-ignored flag.
 if [ "$RELAUNCH" -eq 1 ]; then
+  [ "$BACKEND_SET" -eq 0 ] || {
+    echo "error: --relaunch reuses the task's recorded backend; --backend cannot override it" >&2
+    exit 1
+  }
   [ "$KIND_SET" -eq 0 ] || {
     echo "error: --relaunch reuses the task's recorded kind; --scout/--secondmate cannot override it" >&2
     exit 1
@@ -2496,11 +2488,8 @@ RAW_LAUNCH=0
 # refuses here exactly as it refuses there.
 RELAUNCH_PRIOR_HARNESS=
 RELAUNCH_PRIOR_CLAUDE_SESSION=
-RELAUNCH_PRIOR_BACKEND=
-RELAUNCH_BACKEND_CHANGED=0
-# 1 when the recorded endpoint is authoritatively gone (or --backend moves the
-# task to a different backend) and this relaunch must create a fresh endpoint
-# for the task rather than adopt its recorded address.
+# 1 when the recorded endpoint is authoritatively gone and this relaunch must
+# create a fresh one for the task rather than adopt its recorded address.
 RELAUNCH_REBIND=0
 if [ "$RELAUNCH" -eq 1 ]; then
   [ "${#POS[@]}" -eq 1 ] || {
@@ -2524,47 +2513,28 @@ if [ "$RELAUNCH" -eq 1 ]; then
     exit 1
   }
   fm_backend_validate_task_endpoint "$RELAUNCH_META" "$ID" || exit 1
-  RELAUNCH_PRIOR_BACKEND=$FM_BACKEND_VALIDATED_BACKEND
+  BACKEND=$FM_BACKEND_VALIDATED_BACKEND
   RELAUNCH_TARGET=$FM_BACKEND_VALIDATED_TARGET
-  if [ "$BACKEND_SET" -eq 1 ]; then
-    BACKEND=$BACKEND_ARG
-  else
-    BACKEND=$RELAUNCH_PRIOR_BACKEND
-  fi
-  [ "$BACKEND" = "$RELAUNCH_PRIOR_BACKEND" ] || RELAUNCH_BACKEND_CHANGED=1
-  fm_backend_validate "$RELAUNCH_PRIOR_BACKEND" || exit 1
-  fm_backend_source "$RELAUNCH_PRIOR_BACKEND" || exit 1
-  # A relaunch must PROVE the previous agent is gone before it launches another
-  # one into the same worktree, and only a backend with a recovery-grade
-  # classifier can (its state-verified answer in bin/fm-backend.sh's
-  # capability table).
-  fm_control_backend_state_verified "$RELAUNCH_PRIOR_BACKEND" || {
-    echo "error: backend '$RELAUNCH_PRIOR_BACKEND' has no recovery-grade agent-state classifier, so a relaunch cannot prove the previous agent exited; refusing rather than risking two agents in one endpoint" >&2
-    exit 1
-  }
   fm_backend_validate_spawn "$BACKEND" || exit 1
   fm_backend_source "$BACKEND" || exit 1
-  if [ "$RELAUNCH_BACKEND_CHANGED" -eq 1 ]; then
-    fm_control_backend_state_verified "$BACKEND" || {
-      echo "error: target backend '$BACKEND' has no recovery-grade agent-state classifier, so a relaunch onto it cannot verify the replacement agent; refusing" >&2
-      exit 1
-    }
-  fi
+  # A relaunch must PROVE the previous agent is gone before it launches another
+  # one into the same endpoint, and only a backend with a recovery-grade
+  # classifier can (its state-verified answer in bin/fm-backend.sh's
+  # capability table).
+  fm_control_backend_state_verified "$BACKEND" || {
+    echo "error: backend '$BACKEND' has no recovery-grade agent-state classifier, so a relaunch cannot prove the previous agent exited; refusing rather than risking two agents in one endpoint" >&2
+    exit 1
+  }
   # The same table refuses a backend that cannot host a REPLACEMENT at all:
   # a T3 thread keeps its conversation, so a turn or a provider change on it
   # continues the same agent instead of launching a new one.
-  fm_control_backend_relaunch_supported "$RELAUNCH_PRIOR_BACKEND" || {
-    echo "error: backend '$RELAUNCH_PRIOR_BACKEND' cannot launch a replacement agent into an existing endpoint (a T3 thread keeps its conversation, so a turn or a provider change on it continues the same agent); refusing to relaunch $ID" >&2
-    exit 1
-  }
   fm_control_backend_relaunch_supported "$BACKEND" || {
     echo "error: backend '$BACKEND' cannot launch a replacement agent into an existing endpoint (a T3 thread keeps its conversation, so a turn or a provider change on it continues the same agent); refusing to relaunch $ID" >&2
     exit 1
   }
   # Two states are agent-free, and both license a relaunch:
-  #   dead    - the endpoint exists and confidently holds no agent. On the same
-  #             backend it is ADOPTED, so the task keeps its exact address; on
-  #             a backend change it triggers a fresh endpoint on the new backend.
+  #   dead    - the endpoint exists and confidently holds no agent. The
+  #             endpoint is ADOPTED, so the task keeps its exact address.
   #   missing - the endpoint itself is gone. There is no endpoint AND therefore
   #             no agent, so a relaunch cannot adopt it: it CREATES a fresh
   #             endpoint in the recorded worktree and the published record
@@ -2575,11 +2545,11 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # now", and an unreachable endpoint can still hold the live agent this
   # relaunch would duplicate. So absence is PROVEN before it may rebind, never
   # inferred from a failed read - and only HERDR and REX can prove it:
-  #   herdr - on a same-backend reclaim, the recorded session's server is
-  #           started and the recorded pane is RE-READ through that session's
-  #           own socket (`dead` adopts, `alive` refuses, `missing` rebinds).
-  #           On a backend change off Herdr, a positively stopped session
-  #           server proves absence without starting Herdr back up.
+  #   herdr - the recorded session's server is started, and the recorded pane is
+  #           RE-READ through that session's own socket. `dead` means the pane
+  #           survived the restart and is adopted after all; `alive` means the
+  #           agent came back and refuses; only a second `missing` proves the
+  #           pane itself did not survive.
   #   rex   - the recorded block is re-read on the server the record names
   #           (rex_server); Rex never reuses an id, so its structured
   #           not-found there proves the block itself is gone. A Rex
@@ -2597,11 +2567,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # owns that vocabulary). The proof itself lives in one place for the whole
   # control plane - fm_control_endpoint_absence_verdict - so `exit` and
   # `relaunch` cannot reach two different answers about one endpoint.
-  RELAUNCH_ABSENCE_MODE=
-  [ "$RELAUNCH_BACKEND_CHANGED" -eq 0 ] || RELAUNCH_ABSENCE_MODE='backend-change'
-  RELAUNCH_STATE=$(fm_backend_agent_state "$RELAUNCH_PRIOR_BACKEND" "$RELAUNCH_TARGET")
-  if fm_control_absence_recheck_applies "$RELAUNCH_PRIOR_BACKEND" "$RELAUNCH_STATE"; then
-    RELAUNCH_ABSENCE=$(fm_control_endpoint_absence_verdict "$RELAUNCH_PRIOR_BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META" "$RELAUNCH_ABSENCE_MODE")
+  RELAUNCH_STATE=$(fm_backend_agent_state "$BACKEND" "$RELAUNCH_TARGET")
+  if fm_control_absence_recheck_applies "$BACKEND" "$RELAUNCH_STATE"; then
+    RELAUNCH_ABSENCE=$(fm_control_endpoint_absence_verdict "$BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META")
     case "${RELAUNCH_ABSENCE%%$'\t'*}" in
       gone) RELAUNCH_STATE=missing ;;
       dead) RELAUNCH_STATE=dead ;;
@@ -2613,7 +2581,7 @@ if [ "$RELAUNCH" -eq 1 ]; then
     esac
   fi
   case "$RELAUNCH_STATE" in
-    dead) [ "$RELAUNCH_BACKEND_CHANGED" -eq 0 ] || RELAUNCH_REBIND=1 ;;
+    dead) ;;
     missing) RELAUNCH_REBIND=1 ;;
     *)
       echo "error: task $ID's endpoint reads '$RELAUNCH_STATE'; a relaunch requires a positively agent-free endpoint (stop the agent first with bin/fm-control.sh $ID exit)" >&2
@@ -2624,18 +2592,14 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RELAUNCH_PRIOR_CLAUDE_SESSION=$(fm_meta_get "$RELAUNCH_META" claude_session_id)
   KIND=$(fm_meta_get "$RELAUNCH_META" kind)
   [ -n "$KIND" ] || KIND=ship
-  # A secondmate whose endpoint is gone (or whose backend is changing) already
-  # has ONE owner for that recovery: the session-start liveness sweep respawns
-  # it with `fm-spawn.sh <id> --secondmate`, which stands its home's own
-  # workspace back up (bin/fm-bootstrap.sh; the secondmate-provisioning skill).
-  # Rebinding one here as well would be a second path to the same outcome, so
-  # this refuses and names the one that owns it.
+  # A secondmate whose endpoint is gone already has ONE owner for that
+  # recovery: the session-start liveness sweep respawns it with
+  # `fm-spawn.sh <id> --secondmate`, which stands its home's own workspace back
+  # up (bin/fm-bootstrap.sh; the secondmate-provisioning skill). Rebinding one
+  # here as well would be a second path to the same outcome, so this refuses
+  # and names the one that owns it.
   if [ "$RELAUNCH_REBIND" -eq 1 ] && [ "$KIND" = secondmate ]; then
-    if [ "$RELAUNCH_BACKEND_CHANGED" -eq 1 ]; then
-      echo "error: moving secondmate $ID to backend '$BACKEND' is owned by the secondmate respawn path, not by relaunch (update config/backend and run bin/fm-spawn.sh $ID --secondmate)" >&2
-    else
-      echo "error: secondmate $ID's recorded endpoint is gone; its recovery is owned by the secondmate respawn path, not by relaunch (run bin/fm-spawn.sh $ID --secondmate, or let the session-start liveness sweep do it)" >&2
-    fi
+    echo "error: secondmate $ID's recorded endpoint is gone; its recovery is owned by the secondmate respawn path, not by relaunch (run bin/fm-spawn.sh $ID --secondmate, or let the session-start liveness sweep do it)" >&2
     exit 1
   fi
   MODE=$(fm_meta_get "$RELAUNCH_META" mode)
@@ -2714,14 +2678,12 @@ if [ "$RELAUNCH" -eq 1 ]; then
     # so keep what herdr actually injected: a rebind still has to prove its own
     # launcher identity, and a task's recorded pane is not it.
     RELAUNCH_LAUNCHER_PANE_ID=${HERDR_PANE_ID:-}
-    if [ "$RELAUNCH_BACKEND_CHANGED" -eq 0 ]; then
-      HERDR_SES=$(fm_meta_get "$RELAUNCH_META" herdr_session)
-      HERDR_WORKSPACE_ID=$(fm_meta_get "$RELAUNCH_META" herdr_workspace_id)
-      HERDR_TAB_ID=$(fm_meta_get "$RELAUNCH_META" herdr_tab_id)
-      HERDR_PANE_ID=$(fm_meta_get "$RELAUNCH_META" herdr_pane_id)
-    fi
+    HERDR_SES=$(fm_meta_get "$RELAUNCH_META" herdr_session)
+    HERDR_WORKSPACE_ID=$(fm_meta_get "$RELAUNCH_META" herdr_workspace_id)
+    HERDR_TAB_ID=$(fm_meta_get "$RELAUNCH_META" herdr_tab_id)
+    HERDR_PANE_ID=$(fm_meta_get "$RELAUNCH_META" herdr_pane_id)
   fi
-  if [ "$BACKEND" = rex ] && [ "$RELAUNCH_BACKEND_CHANGED" -eq 0 ]; then
+  if [ "$BACKEND" = rex ]; then
     FM_REX_TASK_SESSION_ID=$(fm_meta_get "$RELAUNCH_META" rex_session_id)
     FM_REX_TASK_WINDOW_ID=$(fm_meta_get "$RELAUNCH_META" rex_window_id)
     FM_REX_TASK_BLOCK_ID=$(fm_meta_get "$RELAUNCH_META" rex_block_id)
@@ -5171,20 +5133,16 @@ if [ "$RELAUNCH" -eq 1 ]; then
       exit 1
     }
     rex_rebind_status=0
-    if [ "$RELAUNCH_BACKEND_CHANGED" -eq 1 ] || [ -z "${FM_REX_TASK_SESSION_ID:-}" ]; then
-      REX_TASK_IDS=$(fm_backend_rex_create_task "$W" "$WT" launcher-home reclaim) || exit 1
-    else
-      REX_TASK_IDS=$(fm_backend_rex_create_task_in_session "$FM_REX_TASK_SESSION_ID" "$W" "$WT") \
-        || rex_rebind_status=$?
-      case "$rex_rebind_status" in
-        0) ;;
-        2) REX_TASK_IDS=$(fm_backend_rex_create_task "$W" "$WT" launcher-home reclaim) || exit 1 ;;
-        *)
-          echo "error: task $ID's endpoint could not be re-created in its recorded Rex session $FM_REX_TASK_SESSION_ID; see the refusal above for what failed" >&2
-          exit 1
-          ;;
-      esac
-    fi
+    REX_TASK_IDS=$(fm_backend_rex_create_task_in_session "$FM_REX_TASK_SESSION_ID" "$W" "$WT") \
+      || rex_rebind_status=$?
+    case "$rex_rebind_status" in
+      0) ;;
+      2) REX_TASK_IDS=$(fm_backend_rex_create_task "$W" "$WT" launcher-home reclaim) || exit 1 ;;
+      *)
+        echo "error: task $ID's endpoint could not be re-created in its recorded Rex session $FM_REX_TASK_SESSION_ID; see the refusal above for what failed" >&2
+        exit 1
+        ;;
+    esac
     read -r FM_REX_TASK_SESSION_ID FM_REX_TASK_WINDOW_ID FM_REX_TASK_BLOCK_ID <<EOF
 $REX_TASK_IDS
 EOF
@@ -5195,25 +5153,17 @@ EOF
     T=$(fm_backend_rex_target "$FM_REX_TASK_SESSION_ID" "$FM_REX_TASK_BLOCK_ID")
     SES=${T%%:*}
     WT_TARGET=$T
-  elif [ "$BACKEND" = tmux ]; then
-    # Moving a task onto tmux creates one fresh tmux window opened directly in
-    # the recorded worktree; the task id, brief, worktree, and branch stay
-    # untouched while the published record moves to the new tmux endpoint.
-    SES=$(fm_backend_tmux_container_ensure) || exit 1
-    T="$SES:$W"
-    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$WT") || exit 1
-    WT_TARGET="$WID"
   else
-    # The recorded endpoint is authoritatively gone (or moving onto Herdr from
-    # another backend), so there is nothing to adopt: create ONE fresh endpoint
-    # for the same task, opened directly in the recorded worktree. The record
-    # published below writes window= (and herdr's ids) from these values, which
-    # is the whole rebind - the task id, brief, worktree, armed poll and status
-    # log are untouched.
+    # The recorded endpoint is authoritatively gone, so there is nothing to
+    # adopt: create ONE fresh endpoint for the same task, opened directly in the
+    # recorded worktree. The record published below writes window= (and herdr's
+    # ids) from these values, which is the whole rebind - the task id, brief,
+    # worktree, armed poll and status log are untouched.
     #
-    # Herdr reaches here only on a PROVEN-gone pane or a proven agent-free
-    # backend move. tmux and every secondmate were already handled or refused,
-    # and rex took the branch above, so there is no dispatch left to make.
+    # Herdr reaches here only on a PROVEN-gone pane: its every read is scoped to
+    # the session the record names (fm_control_endpoint_absence_verdict owns
+    # that argument). tmux and every secondmate were already refused, and rex
+    # took the branch above, so there is no dispatch left to make.
     #
     # This deliberately uses the FLAT container shape rather than Herdr's
     # presentation projection: projection is a presentation-only layout that is
@@ -5227,40 +5177,37 @@ EOF
     # docs/agent-control.md rather than fixed here, because the remedy is
     # machinery the ordinary flat spawn path does not have either.
     #
-    # On a same-backend reclaim, re-create the tab under the RECORDED herdr
-    # session so reclaiming from another seat never relocates the task onto a
-    # different herdr server. On a backend move onto Herdr there is no prior
-    # Herdr session, so use the ordinary launcher-home container placement.
-    if [ "$RELAUNCH_BACKEND_CHANGED" -eq 1 ]; then
-      HERDR_CONTAINER_RAW=$(HERDR_PANE_ID="$RELAUNCH_LAUNCHER_PANE_ID" \
-        fm_backend_herdr_container_ensure "$PROJ_ABS" launcher-home) || exit 1
-    else
-      HERDR_REBIND_SES=${RELAUNCH_TARGET%%:*}
-      HERDR_CONTAINER_RAW=$(HERDR_PANE_ID="$RELAUNCH_LAUNCHER_PANE_ID" \
-        fm_backend_herdr_container_ensure "$PROJ_ABS" launcher-home "$HERDR_REBIND_SES") || {
-        # container_ensure returns 1 for several unrelated reasons - a failed
-        # version check, a server that will not start, an ambiguous workspace
-        # label, a cross-session launcher identity, a failed workspace create -
-        # and each already printed its own accurate message. Add only what this
-        # layer actually knows, and name the session mismatch solely when there
-        # IS one, rather than asserting a cause this condition cannot establish.
-        #
-        # A seat with NO herdr pane never reaches the cross-session guard at all:
-        # fm_backend_herdr_launcher_identity returns 2 for it and the placement
-        # falls back to the recorded session's labeled container, which is what
-        # makes a plain ssh or cron reclaim work. Its ambient session still reads
-        # `default` (fm_backend_herdr_session's fallback), so the inequality alone
-        # would fire for EVERY named-session task reclaimed from a plain shell and
-        # send the operator chasing a session mismatch that was never the cause.
-        HERDR_AMBIENT_SES=$(fm_backend_herdr_session)
-        if [ -n "$RELAUNCH_LAUNCHER_PANE_ID" ] && [ "$HERDR_AMBIENT_SES" != "$HERDR_REBIND_SES" ]; then
-          echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; this seat is running in herdr session '$HERDR_AMBIENT_SES', and a reclaim never moves a task to another session" >&2
-        else
-          echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; see the refusal above for what failed" >&2
-        fi
-        exit 1
-      }
-    fi
+    # Re-create the tab under the RECORDED herdr session. Without the explicit
+    # session the container would resolve from the AMBIENT one
+    # (${HERDR_SESSION:-default}), so reclaiming a task recorded on a named
+    # session from a seat that is not in it would silently relocate the task
+    # onto another herdr server - an identity change, published as a
+    # self-consistent but wrong record.
+    HERDR_REBIND_SES=${RELAUNCH_TARGET%%:*}
+    HERDR_CONTAINER_RAW=$(HERDR_PANE_ID="$RELAUNCH_LAUNCHER_PANE_ID" \
+      fm_backend_herdr_container_ensure "$PROJ_ABS" launcher-home "$HERDR_REBIND_SES") || {
+      # container_ensure returns 1 for several unrelated reasons - a failed
+      # version check, a server that will not start, an ambiguous workspace
+      # label, a cross-session launcher identity, a failed workspace create -
+      # and each already printed its own accurate message. Add only what this
+      # layer actually knows, and name the session mismatch solely when there
+      # IS one, rather than asserting a cause this condition cannot establish.
+      #
+      # A seat with NO herdr pane never reaches the cross-session guard at all:
+      # fm_backend_herdr_launcher_identity returns 2 for it and the placement
+      # falls back to the recorded session's labeled container, which is what
+      # makes a plain ssh or cron reclaim work. Its ambient session still reads
+      # `default` (fm_backend_herdr_session's fallback), so the inequality alone
+      # would fire for EVERY named-session task reclaimed from a plain shell and
+      # send the operator chasing a session mismatch that was never the cause.
+      HERDR_AMBIENT_SES=$(fm_backend_herdr_session)
+      if [ -n "$RELAUNCH_LAUNCHER_PANE_ID" ] && [ "$HERDR_AMBIENT_SES" != "$HERDR_REBIND_SES" ]; then
+        echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; this seat is running in herdr session '$HERDR_AMBIENT_SES', and a reclaim never moves a task to another session" >&2
+      else
+        echo "error: task $ID's endpoint could not be re-created in its recorded herdr session '$HERDR_REBIND_SES'; see the refusal above for what failed" >&2
+      fi
+      exit 1
+    }
     CONTAINER=${HERDR_CONTAINER_RAW%%$'\t'*}
     HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
     HERDR_SES=${CONTAINER%%:*}
@@ -7523,7 +7470,7 @@ SPAWN_META_PATH=$SPAWN_META_TMP
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend backend_detect herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential claude_session_id", keys, " ")
+      split("window endpoint_task_id worktree project harness hermes_profile hermes_home kind mode yolo branch tasktmp base_branch upstream_consent closes forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential claude_session_id", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)

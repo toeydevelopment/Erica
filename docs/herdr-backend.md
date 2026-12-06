@@ -844,7 +844,6 @@ A replacement marker that clears with no owner marker hands the session back to 
 A replacement marker left behind fails every operation naming its path, so the owner must remove it when the replacement ends.
 Every operation checks the session directory for a replacement marker once, even when the server reports running, so a replacement marker holds callers off the old server as well as the new one.
 That check reuses the `status` read Firstmate already makes, which reports the socket even while the server is stopped ([verification](verification/runtime-backends.md#session-directory)); a Herdr whose `status` omits the socket cannot carry the markers and keeps the default behavior.
-When `firstmate-server-owner` is present, `firstmate-server-replacing` is absent, and `status` reports the server stopped, `bin/fm-teardown.sh` treats the session's recorded endpoints as proven gone without starting Herdr while keeping every unlanded-work refusal intact.
 
 ### Husks after a server restart
 
