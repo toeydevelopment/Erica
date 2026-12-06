@@ -3444,6 +3444,7 @@ teardown_herdr_require_prerequisites() {  # <task-id>
     fm_backend_herdr_parse_target \
     fm_backend_herdr_pane_presence_state \
     fm_backend_herdr_workspace_presence_state \
+    fm_backend_herdr_server_lifecycle_state \
     fm_backend_herdr_endpoint_confirmed_gone \
     fm_backend_herdr_explicit_close_pane_confirmed \
     fm_backend_herdr_presentation_session_lock_path; do
@@ -3476,6 +3477,12 @@ teardown_herdr_preflight_target() {  # <target> <task-id>
   case "$presence" in
     dead|present) ;;
     *)
+      if [ "$(fm_backend_herdr_server_lifecycle_state "$session")" = retired ]; then
+        # External server owner marker is present and the server is positively
+        # stopped (not replacing), so no Herdr endpoint can be live and there is
+        # no running server to lock or mutate.
+        return 0
+      fi
       echo "error: herdr endpoint $target for $task_id has ambiguous structured presence; nothing was changed - restore reliable endpoint inspection and rerun teardown" >&2
       return 1
       ;;
@@ -3617,11 +3624,14 @@ cleanup_firstmate_home_children() {
     if [ -n "$child_t" ]; then
       if [ "$child_backend" = herdr ]; then
         fm_backend_herdr_parse_target "$child_t" || return 1
-        if ! teardown_herdr_session_lock_held "$FM_BACKEND_HERDR_SESSION"; then
+        if [ "$(fm_backend_herdr_server_lifecycle_state "$FM_BACKEND_HERDR_SESSION")" = retired ]; then
+          :
+        elif ! teardown_herdr_session_lock_held "$FM_BACKEND_HERDR_SESSION"; then
           echo "error: herdr session presentation lock is not held for child $child_id; retaining that child's durable identity records and stopping forced cleanup" >&2
           return 1
+        else
+          fm_backend_herdr_kill_serialized "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" 2>/dev/null || true
         fi
-        fm_backend_herdr_kill_serialized "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" 2>/dev/null || true
         if ! fm_backend_herdr_endpoint_confirmed_gone "$child_t"; then
           echo "error: herdr pane $child_t for child $child_id is not confirmed gone; retaining that child's durable identity records and stopping forced cleanup" >&2
           return 1
@@ -3932,10 +3942,16 @@ teardown_herdr_journal_orphaned() {
     [ "$FM_BACKEND_HERDR_JOURNAL_SESSION:$FM_BACKEND_HERDR_JOURNAL_PANE_ID" = "$T" ]
   fi
 }
+TEARDOWN_HERDR_RETIRED=0
+if [ "$BACKEND" = herdr ] \
+   && [ "$(fm_backend_herdr_server_lifecycle_state "$TEARDOWN_HERDR_SESSION")" = retired ]; then
+  TEARDOWN_HERDR_RETIRED=1
+fi
 HERDR_PRESENTATION_RETIRE_CANDIDATE=0
 HERDR_PRESENTATION_SESSION=
 HERDR_PRESENTATION_PANE=
 if [ "$BACKEND" = herdr ] \
+   && [ "$TEARDOWN_HERDR_RETIRED" != 1 ] \
    && { [ -e "$HERDR_PRESENTATION_JOURNAL" ] || [ -L "$HERDR_PRESENTATION_JOURNAL" ]; }; then
   fm_backend_source herdr || true
   HERDR_PRESENTATION_SESSION=$(meta_value "$META" herdr_session)
@@ -3952,7 +3968,9 @@ if [ "$BACKEND" = herdr ] \
   fi
 fi
 
-if [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
+if [ "$TEARDOWN_HERDR_RETIRED" = 1 ]; then
+  :
+elif [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
   # The presentation lock was acquired above, before any destructive step; a
   # contended lock already refused this teardown while everything was intact.
   if teardown_herdr_session_lock_held "$HERDR_PRESENTATION_SESSION"; then
@@ -3977,7 +3995,9 @@ elif [ "$BACKEND" = herdr ]; then
   fi
 fi
 
-if [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
+if [ "$TEARDOWN_HERDR_RETIRED" = 1 ]; then
+  :
+elif [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
   if [ "$(fm_backend_herdr_pane_agent_state "$HERDR_PRESENTATION_SESSION" "$HERDR_PRESENTATION_PANE")" = dead ]; then
     rm -f "$HERDR_PRESENTATION_JOURNAL"
   else

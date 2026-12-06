@@ -2625,9 +2625,12 @@ test_spawn_relaunch_refuses_contradicting_flags() {
   dir=$(new_case flags rl16)
   add_ship_task "$dir" rl16 claude
   printf 'zsh' > "$dir/fake/command"
-  out=$(run_spawn "$dir" rl16 --relaunch --backend herdr); rc=$?
-  expect_code 1 "$rc" "--backend should be refused alongside --relaunch"
-  assert_contains "$out" "recorded backend" "the refusal should name the recorded backend rule"
+  out=$(run_spawn "$dir" rl16 --relaunch --mode local-only); rc=$?
+  expect_code 1 "$rc" "--mode should be refused alongside --relaunch"
+  assert_contains "$out" "recorded delivery mode" "the refusal should name the recorded delivery mode rule"
+  out=$(run_spawn "$dir" rl16 --relaunch --backend t3code); rc=$?
+  expect_code 1 "$rc" "--backend with a non-relaunchable backend should be refused alongside --relaunch"
+  assert_contains "$out" "cannot launch a replacement agent" "the refusal should name the non-relaunchable backend rule"
   out=$(run_spawn "$dir" rl16 --relaunch --scout); rc=$?
   expect_code 1 "$rc" "--scout should be refused alongside --relaunch"
   assert_contains "$out" "recorded kind" "the refusal should name the recorded kind rule"
@@ -3487,6 +3490,260 @@ SH
   pass "fm-control exit removes the dialog file before it releases the control lock"
 }
 
+# --- 8. relaunch --backend (moving a task across backends) ------------------
+
+# Sets HERDR_CASE_DIR with a Herdr-recorded ship task (branch=task-<id>,
+# uncommitted change in $wt, Herdr server stopped) plus a running fake Rex
+# server ready to host the moved task.
+herdr_to_rex_case_or_skip() {  # <name> <id>
+  local name=$1 id=$2 dir n uuid
+  herdr_case_or_skip "$name" "$id" || return 1
+  dir=$HERDR_CASE_DIR
+  printf 'branch=task-%s\n' "$id" >> "$dir/home/state/$id.meta"
+  printf 'uncommitted-work-%s\n' "$id" > "$dir/wt/uncommitted.txt"
+  make_rex_fake "$dir/rex"
+  # Pre-seed process views for minted Rex blocks so wait_agent_state observes
+  # the replacement agent alive once the launch command lands.
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    uuid=$(printf '%08x-0000-7000-8000-%012x' "$n" "$n")
+    printf '{"foreground":{"pid":%s,"name":"claude","path":"/usr/bin/claude","argv0":"claude","cwd":"%s"},"ancestors":[],"last_exit":null}\n' \
+      "$$" "$dir/wt" > "$dir/rex/fake/process/$uuid.json"
+  done
+  mv "$dir/rex/bin/rex" "$dir/rex/bin/rex-fake"
+  cat > "$dir/rex/bin/rex" <<'SH'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    ". '"*"'") staged=${a#". '"}; staged=${staged%"'"}; [ ! -f "$staged" ] || cat "$staged" >> "$FM_REX_FAKE_DIR/launched" ;;
+  esac
+done
+exec "$(dirname "$0")/rex-fake" "$@"
+SH
+  chmod +x "$dir/rex/bin/rex"
+  return 0
+}
+
+run_herdr_rex_control() {  # <case-dir> <args...>
+  local dir=$1; shift
+  env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
+    -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u TERM_PROGRAM -u REX_SESSION -u REX_BLOCK -u REX_SERVER \
+    PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+    REX_BIN_DIR="$dir/rex/bin" FM_REX_FAKE_DIR="$dir/rex/fake" FM_REX_FAKE_DEAD_PID=99999999 \
+    FM_SPAWN_NO_GUARD=1 FM_CONTROL_POLL=0.05 FM_CONTROL_SETTLE_WAIT=0.2 \
+    FM_CONTROL_EXIT_WAIT=2 FM_CONTROL_LAUNCH_WAIT=2 GROK_HOME="$dir/grokhome" \
+    "$CONTROL" "$@" 2>&1
+}
+
+run_herdr_rex_spawn() {  # <case-dir> <args...>
+  local dir=$1; shift
+  env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
+    -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID -u TERM_PROGRAM -u REX_SESSION -u REX_BLOCK -u REX_SERVER \
+    PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+    REX_BIN_DIR="$dir/rex/bin" FM_REX_FAKE_DIR="$dir/rex/fake" FM_REX_FAKE_DEAD_PID=99999999 \
+    FM_SPAWN_NO_GUARD=1 GROK_HOME="$dir/grokhome" \
+    "$SPAWN" "$@" 2>&1
+}
+
+test_herdr_to_rex_relaunch_with_stopped_herdr_server() {
+  local dir id=bm1 out rc=0 log meta new_sid new_bid
+  herdr_to_rex_case_or_skip herdr-to-rex "$id" || {
+    echo "skip - herdr-to-rex relaunch needs jq"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  meta="$dir/home/state/$id.meta"
+
+  out=$(run_herdr_rex_control "$dir" "$id" relaunch --backend rex --note 'move from stopped herdr to rex') || rc=$?
+  log=$(cat "$dir/fake/herdr-log")
+  expect_code 0 "$rc" "herdr->rex relaunch should succeed when Herdr server is stopped"$'\n'"$out"$'\n'"$log"
+
+  assert_contains "$out" "relaunched $id " "relaunch should report completion"
+  assert_contains "$out" "backend=rex" "relaunch output should name the new rex backend"
+  assert_not_contains "$log" "server --session" \
+    "moving off a stopped Herdr server must not start Herdr back up"
+  assert_contains "$log" "status --json" \
+    "moving off Herdr should still check the Herdr server state"
+
+  [ "$(meta_field "$dir" "$id" backend)" = rex ] \
+    || fail "republished meta should record backend=rex, got $(meta_field "$dir" "$id" backend)"
+  [ "$(meta_field "$dir" "$id" worktree)" = "$dir/wt" ] \
+    || fail "republished meta should keep the same worktree, got $(meta_field "$dir" "$id" worktree)"
+  [ "$(meta_field "$dir" "$id" branch)" = "task-$id" ] \
+    || fail "republished meta should keep the same branch, got $(meta_field "$dir" "$id" branch)"
+  [ "$(meta_field "$dir" "$id" endpoint_task_id)" = "$id" ] \
+    || fail "republished meta should keep the same task id"
+  [ "$(cat "$dir/wt/uncommitted.txt")" = "uncommitted-work-$id" ] \
+    || fail "uncommitted work in the recorded worktree must survive untouched"
+
+  new_sid=$(meta_field "$dir" "$id" rex_session_id)
+  new_bid=$(meta_field "$dir" "$id" rex_block_id)
+  [ -n "$new_sid" ] && [ -n "$new_bid" ] \
+    || fail "republished meta must carry rex_session_id and rex_block_id"
+  [ -n "$(meta_field "$dir" "$id" rex_server)" ] \
+    || fail "republished meta must carry rex_server"
+  [ -n "$(meta_field "$dir" "$id" rex_window_id)" ] \
+    || fail "republished meta must carry rex_window_id"
+  [ "$(meta_field "$dir" "$id" window)" = "${new_sid#session:}:${new_bid#block:}" ] \
+    || fail "republished window= should match the new rex session:block, got $(meta_field "$dir" "$id" window)"
+
+  assert_no_regex '^herdr_' "$meta" \
+    "republished meta must drop all old herdr_* fields"
+  assert_grep 'move from stopped herdr to rex' "$dir/home/data/$id/brief.md" \
+    "progress note should be appended to brief.md"
+  assert_present "$dir/rex/fake/launched" \
+    "replacement agent launch command should be delivered to the new Rex block"
+  pass "fm-control relaunch --backend rex: moves a stopped-Herdr task to Rex without starting Herdr and drops herdr_* fields"
+}
+
+test_herdr_to_rex_relaunch_refuses_while_old_agent_may_be_live() {
+  local dir out rc meta
+  # Case A: direct fm-spawn --relaunch --backend rex refuses while old Herdr agent is live.
+  herdr_to_rex_case_or_skip herdr-to-rex-live bm2 || {
+    echo "skip - herdr-to-rex live refusal needs jq"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  meta="$dir/home/state/bm2.meta"
+  cp "$meta" "$dir/meta.before"
+  rm -f "$dir/fake/herdr-stopped"
+  : > "$dir/fake/herdr-agent-live"
+
+  out=$(run_herdr_rex_spawn "$dir" bm2 --relaunch --backend rex --harness claude); rc=$?
+  expect_code 1 "$rc" "fm-spawn --relaunch --backend rex must refuse while the old Herdr agent is live"$'\n'"$out"
+  assert_contains "$out" "alive" "refusal should name the live old endpoint state"
+  cmp -s "$dir/meta.before" "$meta" \
+    || fail "refused backend move must not modify the task record"
+  [ ! -e "$dir/rex/fake/launched" ] \
+    || fail "refused backend move must not launch a replacement on Rex"
+
+  # Case B: fm-control relaunch --backend rex refuses when Herdr server state is unreadable.
+  herdr_to_rex_case_or_skip herdr-to-rex-unreadable bm3 || return 0
+  dir=$HERDR_CASE_DIR
+  meta="$dir/home/state/bm3.meta"
+  cp "$meta" "$dir/meta.before"
+  cat > "$dir/fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_FAKE_DIR/herdr-log"
+echo 'error: transport broken' >&2
+exit 1
+SH
+  chmod +x "$dir/fakebin/herdr"
+
+  out=$(run_herdr_rex_control "$dir" bm3 relaunch --backend rex --note 'should refuse'); rc=$?
+  expect_code 1 "$rc" "herdr->rex relaunch must refuse when Herdr server state is unreadable"$'\n'"$out"
+  assert_not_contains "$(cat "$dir/fake/herdr-log")" "server --session" \
+    "unreadable Herdr state on backend move must refuse without starting Herdr"
+  cmp -s "$dir/meta.before" "$meta" \
+    || fail "refused backend move on unreadable Herdr state must keep prior meta"
+  [ ! -e "$dir/rex/fake/launched" ] \
+    || fail "refused backend move on unreadable Herdr state must not launch on Rex"
+
+  # Case C: fm-control relaunch --backend rex refuses while Herdr server is mid-replacement.
+  herdr_to_rex_case_or_skip herdr-to-rex-replacing bm3r || return 0
+  dir=$HERDR_CASE_DIR
+  meta="$dir/home/state/bm3r.meta"
+  cp "$meta" "$dir/meta.before"
+  mkdir -p "$dir/herdr-ses"
+  : > "$dir/herdr-ses/firstmate-server-replacing"
+  cat > "$dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "\$FM_FAKE_DIR/herdr-log"
+case "\${1:-} \${2:-}" in
+  "status --json")
+    printf '{"server":{"running":false,"socket":"%s/herdr.sock"}}\n' "$dir/herdr-ses"
+    exit 0 ;;
+  *)
+    printf '{"error":{"code":"server_not_running"}}\n' >&2
+    exit 1 ;;
+esac
+SH
+  chmod +x "$dir/fakebin/herdr"
+
+  out=$(run_herdr_rex_control "$dir" bm3r relaunch --backend rex --note 'should refuse'); rc=$?
+  expect_code 1 "$rc" "herdr->rex relaunch must refuse while Herdr replacement marker is present"$'\n'"$out"
+  assert_not_contains "$(cat "$dir/fake/herdr-log")" "server --session" \
+    "replacing Herdr state on backend move must refuse without starting Herdr"
+  cmp -s "$dir/meta.before" "$meta" \
+    || fail "refused backend move on replacing Herdr state must keep prior meta"
+  [ ! -e "$dir/rex/fake/launched" ] \
+    || fail "refused backend move on replacing Herdr state must not launch on Rex"
+  pass "relaunch --backend rex: refuses while old Herdr agent is live, server state is unreadable, or replacement is active"
+}
+
+test_herdr_relaunch_without_backend_stays_unchanged() {
+  local dir id=bm4 out rc=0 log
+  herdr_to_rex_case_or_skip herdr-no-backend "$id" || {
+    echo "skip - herdr relaunch without --backend needs jq"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+
+  out=$(run_herdr_rex_control "$dir" "$id" relaunch --note 'stay on herdr') || rc=$?
+  log=$(cat "$dir/fake/herdr-log")
+  expect_code 0 "$rc" "relaunch without --backend should keep same-backend Herdr behavior"$'\n'"$out"$'\n'"$log"
+
+  assert_contains "$log" "server --session fmlab" \
+    "without --backend, a stopped Herdr server still starts to check whether the pane survived"
+  [ "$(meta_field "$dir" "$id" backend)" = herdr ] \
+    || fail "without --backend, backend must stay herdr, got $(meta_field "$dir" "$id" backend)"
+  [ "$(meta_field "$dir" "$id" window)" = 'fmlab:%7' ] \
+    || fail "without --backend, surviving Herdr pane must be adopted, got $(meta_field "$dir" "$id" window)"
+  [ ! -e "$dir/rex/fake/launched" ] \
+    || fail "without --backend, Rex must not be touched"
+  pass "fm-control relaunch without --backend: keeps existing same-backend Herdr adoption unchanged"
+}
+
+test_relaunch_backend_move_refuses_secondmate_and_non_relaunch_verbs() {
+  local dir out rc meta
+  dir=$(new_case bm-refuse bm5)
+  add_ship_task "$dir" bm5 claude
+  meta="$dir/home/state/bm5.meta"
+  cp "$meta" "$dir/meta.before"
+
+  out=$(run_control "$dir" bm5 exit --backend rex); rc=$?
+  expect_code 1 "$rc" "--backend must be refused on exit"
+  assert_contains "$out" "apply to 'relaunch' only" "refusal should state --backend applies to relaunch only"
+
+  out=$(run_control "$dir" bm5 relaunch --backend t3code --note 'bad backend'); rc=$?
+  expect_code 1 "$rc" "relaunch --backend t3code must refuse before stopping"
+  assert_contains "$out" "cannot host a replacement agent" "refusal should name the unsupported target backend"
+  [ "$(cat "$dir/fake/command")" = claude ] \
+    || fail "refused target backend must leave the running agent untouched"
+  cmp -s "$dir/meta.before" "$meta" \
+    || fail "refused target backend must leave the task record untouched"
+
+  dir=$(new_case bm-sm bm6)
+  mkdir -p "$dir/home/data/bm6" "$dir/smhome/state" "$dir/smhome/data" "$dir/smhome/bin"
+  printf '# secondmate brief\n' > "$dir/home/data/bm6/brief.md"
+  printf 'bm6\n' > "$dir/smhome/.fm-secondmate-home"
+  printf '# agents\n' > "$dir/smhome/AGENTS.md"
+  meta="$dir/home/state/bm6.meta"
+  {
+    echo "window=fmses:fm-bm6"
+    echo "endpoint_task_id=bm6"
+    echo "worktree=$dir/smhome"
+    echo "project=$dir/smhome"
+    echo "harness=claude"
+    echo "kind=secondmate"
+    echo "mode=secondmate"
+    echo "yolo=off"
+    echo "model=default"
+    echo "effort=default"
+    echo "home=$dir/smhome"
+  } > "$meta"
+  printf '%s\n' "fm-bm6" > "$dir/fake/windows"
+  printf 'claude' > "$dir/fake/command"
+  cp "$meta" "$dir/meta.before"
+  out=$(run_control "$dir" bm6 relaunch --backend rex); rc=$?
+  expect_code 1 "$rc" "secondmate relaunch --backend must refuse before stopping"
+  assert_contains "$out" "secondmate respawn path" "refusal should point to the secondmate respawn path"
+  [ "$(cat "$dir/fake/command")" = claude ] \
+    || fail "refused secondmate backend move must leave the running agent untouched"
+  cmp -s "$dir/meta.before" "$meta" \
+    || fail "refused secondmate backend move must leave the task record untouched"
+  pass "fm-control relaunch --backend: refuses non-relaunch verbs, non-relaunch target backends, and secondmates before stopping"
+}
+
 test_relaunch_off_opencode_removes_tracked_wiring
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
@@ -3593,3 +3850,7 @@ test_herdr_rebind_failure_from_a_plain_shell_names_the_real_cause
 test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
 test_away_branch_relaunch_accepts_existing_dispatchable_items
+test_herdr_to_rex_relaunch_with_stopped_herdr_server
+test_herdr_to_rex_relaunch_refuses_while_old_agent_may_be_live
+test_herdr_relaunch_without_backend_stays_unchanged
+test_relaunch_backend_move_refuses_secondmate_and_non_relaunch_verbs

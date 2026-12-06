@@ -3825,6 +3825,148 @@ test_herdr_flat_teardown_refuses_records_on_unparseable_presence() {
   pass "herdr flat teardown never erases records when pane presence is unparseable"
 }
 
+test_herdr_retired_stopped_server_teardown_cleans_up_landed_and_refuses_unlanded() {
+  local case_dir ses_dir log rc
+  # Case 1: stopped Herdr server with firstmate-server-owner present counts as
+  # proven endpoint-gone for a landed task without starting Herdr.
+  case_dir=$(make_case herdr-retired-landed)
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  ses_dir="$case_dir/herdr-session"
+  mkdir -p "$ses_dir"
+  printf 'systemd user unit herdr-default.service\n' > "$ses_dir/firstmate-server-owner"
+  log="$case_dir/herdr.log"; : > "$log"
+  : > "$case_dir/state/task-x1.status"
+  : > "$case_dir/state/task-x1.turn-ended"
+  cat > "$case_dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "\$*" >> "\${FM_FAKE_HERDR_LOG:?}"
+case "\${1:-} \${2:-}" in
+  "status --json")
+    printf '{"server":{"running":false,"socket":"%s/herdr.sock"}}\n' "$ses_dir"
+    exit 0
+    ;;
+  "session list")
+    printf '{"sessions":[{"name":"default","running":false,"socket_path":"%s/herdr.sock"}]}\n' "$ses_dir"
+    exit 0
+    ;;
+  *)
+    printf '{"error":{"code":"server_not_running"}}\n' >&2
+    exit 1
+    ;;
+esac
+SH
+  chmod +x "$case_dir/fakebin/herdr"
+
+  rc=0
+  FM_FAKE_HERDR_LOG="$log" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -eq 0 ] \
+    || fail "herdr-retired-landed: teardown refused a landed task on a retired stopped Herdr server (rc=$rc): $(cat "$case_dir/stderr")"
+  [ ! -e "$case_dir/state/task-x1.meta" ] \
+    || fail "herdr-retired-landed: teardown left task meta behind"
+  [ ! -e "$case_dir/state/task-x1.status" ] \
+    || fail "herdr-retired-landed: teardown left task status behind"
+  if grep -q '^server ' "$log"; then
+    fail "herdr-retired-landed: teardown started Herdr: $(cat "$log")"
+  fi
+  if grep -q '^pane close' "$log"; then
+    fail "herdr-retired-landed: teardown tried to close a pane on a stopped server: $(cat "$log")"
+  fi
+  assert_grep "teardown task-x1 complete" "$case_dir/stdout" \
+    "herdr-retired-landed: teardown did not report completion"
+
+  # Case 2: unlanded work still refuses even when Herdr is retired/stopped.
+  case_dir=$(make_case herdr-retired-unlanded)
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  wt_commit "$case_dir" "unlanded local commit"
+  ses_dir="$case_dir/herdr-session"
+  mkdir -p "$ses_dir"
+  printf 'systemd user unit herdr-default.service\n' > "$ses_dir/firstmate-server-owner"
+  log="$case_dir/herdr.log"; : > "$log"
+  : > "$case_dir/state/task-x1.status"
+  cat > "$case_dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "\$*" >> "\${FM_FAKE_HERDR_LOG:?}"
+case "\${1:-} \${2:-}" in
+  "status --json")
+    printf '{"server":{"running":false,"socket":"%s/herdr.sock"}}\n' "$ses_dir"
+    exit 0
+    ;;
+  *)
+    printf '{"error":{"code":"server_not_running"}}\n' >&2
+    exit 1
+    ;;
+esac
+SH
+  chmod +x "$case_dir/fakebin/herdr"
+
+  rc=0
+  FM_FAKE_HERDR_LOG="$log" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || fail "herdr-retired-unlanded: teardown discarded unlanded work on a retired Herdr server"
+  [ -e "$case_dir/state/task-x1.meta" ] \
+    || fail "herdr-retired-unlanded: unlanded refusal erased task meta"
+  [ -d "$case_dir/wt" ] \
+    || fail "herdr-retired-unlanded: unlanded refusal removed the worktree"
+  assert_grep "REFUSED" "$case_dir/stderr" \
+    "herdr-retired-unlanded: expected unlanded-work REFUSED diagnostic"
+
+  # Case 3: stopped Herdr WITHOUT firstmate-server-owner still refuses.
+  case_dir=$(make_case herdr-stopped-unowned)
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  ses_dir="$case_dir/herdr-session"
+  mkdir -p "$ses_dir"
+  log="$case_dir/herdr.log"; : > "$log"
+  : > "$case_dir/state/task-x1.status"
+  cat > "$case_dir/fakebin/herdr" <<SH
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "\$*" >> "\${FM_FAKE_HERDR_LOG:?}"
+case "\${1:-} \${2:-}" in
+  "status --json")
+    printf '{"server":{"running":false,"socket":"%s/herdr.sock"}}\n' "$ses_dir"
+    exit 0
+    ;;
+  *)
+    printf '{"error":{"code":"server_not_running"}}\n' >&2
+    exit 1
+    ;;
+esac
+SH
+  chmod +x "$case_dir/fakebin/herdr"
+
+  rc=0
+  FM_FAKE_HERDR_LOG="$log" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || fail "herdr-stopped-unowned: teardown must refuse when owner marker is absent"
+  [ -e "$case_dir/state/task-x1.meta" ] \
+    || fail "herdr-stopped-unowned: refusal erased task meta"
+  assert_grep "ambiguous structured presence" "$case_dir/stderr" \
+    "herdr-stopped-unowned: expected ambiguous structured presence refusal"
+
+  # Case 4: stopped Herdr WITH firstmate-server-replacing present still refuses.
+  printf 'systemd user unit herdr-default.service\n' > "$ses_dir/firstmate-server-owner"
+  : > "$ses_dir/firstmate-server-replacing"
+  rc=0
+  FM_FAKE_HERDR_LOG="$log" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] \
+    || fail "herdr-stopped-replacing: teardown must refuse while server replacement marker is present"
+  [ -e "$case_dir/state/task-x1.meta" ] \
+    || fail "herdr-stopped-replacing: refusal erased task meta"
+  assert_grep "ambiguous structured presence" "$case_dir/stderr" \
+    "herdr-stopped-replacing: expected ambiguous structured presence refusal during replacement"
+
+  pass "herdr retired stopped server: teardown cleans up landed tasks without starting Herdr while preserving unlanded and unowned/replacing refusals"
+}
+
 assert_herdr_teardown_preflight_refuses_before_changes() {
   local mode=$1 case_dir log closed rc thlog teardown_bin
   case_dir=$(make_case "herdr-preflight-$mode")
@@ -6758,6 +6900,7 @@ test_teardown_leaves_polytoken_layer_for_other_harnesses
 test_herdr_teardown_clears_escalation_marker
 test_herdr_flat_teardown_refuses_orphaning_records_then_retry_completes
 test_herdr_flat_teardown_refuses_records_on_unparseable_presence
+test_herdr_retired_stopped_server_teardown_cleans_up_landed_and_refuses_unlanded
 test_herdr_flat_teardown_preflight_refuses_before_changes
 test_herdr_teardown_presentation_lock_namespace_is_per_account
 test_forced_secondmate_herdr_child_preflight_refuses_before_changes
